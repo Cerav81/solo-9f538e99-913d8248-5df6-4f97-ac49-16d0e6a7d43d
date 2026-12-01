@@ -47,9 +47,10 @@ app = FastAPI(
     description=(
         "固定子进程槽位（默认 2）的对冲调度：原任务超时未出图且有空槽、"
         "无排队原任务时加跑一次副本；首份成功成品即交付，其余进程终止；"
-        "新瓦片排队时撤掉原进程仍在跑的副本让位。"
+        "新瓦片排队时撤掉原进程仍在跑的副本让位。调度按索引驱动，每轮"
+        "对作业记录的访问量只随槽位总数与本轮派发量增长，与历史作业数无关。"
     ),
-    version="1.0.0",
+    version="2.0.0",
     lifespan=lifespan,
 )
 
@@ -68,6 +69,13 @@ class TileSpec(BaseModel):
         None, ge=0,
         description="原任务运行超过该秒数仍未出图才加跑副本；"
                     "留空用服务默认值")
+    original_linger_after: float = Field(
+        0.0, ge=0,
+        description="原任务出图/失败后继续存活的秒数（仍占槽，0=立即退出）")
+    duplicate_linger_after: float = Field(
+        0.0, ge=0,
+        description="副本出图/失败后继续存活的秒数（仍占槽，0=立即退出）；"
+                    "用于模拟出图后副本未实际退出的情形")
 
     @field_validator("tile_id")
     @classmethod
@@ -79,7 +87,7 @@ class TileSpec(BaseModel):
 
 
 class BatchSubmitRequest(BaseModel):
-    tiles: list[TileSpec] = Field(..., min_length=1, max_length=50)
+    tiles: list[TileSpec] = Field(..., min_length=1, max_length=100)
 
 
 class BatchSubmitResponse(BaseModel):
@@ -112,6 +120,8 @@ async def submit_batch(req: BatchSubmitRequest) -> BatchSubmitResponse:
             duplicate_duration=spec.duplicate_duration,
             original_fail=spec.original_fail,
             duplicate_fail=spec.duplicate_fail,
+            original_linger=spec.original_linger_after,
+            duplicate_linger=spec.duplicate_linger_after,
         )
         jobs.append(job)
     return BatchSubmitResponse(
@@ -120,16 +130,27 @@ async def submit_batch(req: BatchSubmitRequest) -> BatchSubmitResponse:
     )
 
 
-@app.get("/jobs", tags=["jobs"], summary="查看全部任务及尝试状态")
+@app.get("/jobs", tags=["jobs"],
+         summary="按接单顺序查看全部作业，含排队数/占槽数/最近一轮访问次数")
 async def list_jobs() -> dict:
     jobs = await manager.list_jobs()
     occupied, queued = await manager.slot_snapshot()
+    stats = await manager.stats_snapshot()
     return {
         "max_slots": manager.max_slots,
         "occupied_slots": occupied,
         "queued_originals": queued,
+        "total_jobs": len(jobs),
+        "last_tick": stats["last_tick"],
+        "recent_ticks": stats["recent_ticks"],
         "jobs": [j.to_dict() for j in jobs],
     }
+
+
+@app.get("/status", tags=["ops"],
+         summary="调度统计：占槽、排队、active 数与每轮作业记录访问次数")
+async def scheduler_status() -> dict:
+    return await manager.stats_snapshot()
 
 
 @app.get("/jobs/{job_id}", tags=["jobs"], summary="查看单个任务及尝试状态")

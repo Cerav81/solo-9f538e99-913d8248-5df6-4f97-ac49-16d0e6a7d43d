@@ -9,11 +9,19 @@
   T2 原任务失败，副本在阈值后加跑并出图，成品可下载；
   T3 两个槽占满且原进程仍在跑时，副本为新瓦片让位（killed），
      新瓦片拿到槽位；随后验证“进程实际退出才腾槽”；
-  T4 首份成功即交付，慢的另一方被终止（同块 only-first-success）。
+  T4 首份成功即交付，慢的另一方被终止（同块 only-first-success）；
+  T5 有原任务排队时不加跑副本；
+  T6 同块两个尝试都成功 -> 只交付首份；
+  T7 作业已出图、副本未实际退出期间槽位仍占用（linger），实际退出后才腾槽，
+     旧成品在此期间仍可下载；
+  T8 子进程启动失败时占位被释放、作业判失败且后续排队作业正常接管；
+  T9 大量历史 + 大量排队：每轮作业记录访问次数只随槽位/派发量增长，
+     与历史作业总数无关；GET /jobs 按接单顺序，凭原作业号可查详情/下载。
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import signal
@@ -59,6 +67,61 @@ def wait_state(base: str, job_id: str, states: set[str],
 
 def kinds(job: dict) -> dict:
     return {a["kind"]: a for a in job["attempts"]}
+
+
+def wait_occupied(base: str, value: int, timeout: float = 20.0) -> int:
+    deadline = time.monotonic() + timeout
+    last = -1
+    while time.monotonic() < deadline:
+        last = http("GET", base, "/status")["occupied_slots"]
+        if last == value:
+            return last
+        time.sleep(0.1)
+    raise AssertionError(f"occupied_slots 未在 {timeout}s 内变为 {value}，"
+                         f"最后为 {last}")
+
+
+@contextlib.contextmanager
+def spawn_server(port: int, data_dir: Path, extra_env: dict | None = None):
+    """在独立端口拉起一个 uvicorn 测试实例（T8 故障注入用）。"""
+    env = {
+        **os.environ,
+        "STATIC_DIR": str(data_dir / "static"),
+        "OUT_DIR": str(data_dir / "output"),
+        "MAX_SLOTS": "2",
+        "HEDGE_THRESHOLD": "2.0",
+        "TICK_INTERVAL": "0.1",
+        "PYTHONPATH": str(ROOT),
+    }
+    if extra_env:
+        env.update(extra_env)
+    base = f"http://127.0.0.1:{port}"
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "app.main:app",
+         "--host", "127.0.0.1", "--port", str(port), "--log-level",
+         "warning"],
+        cwd=ROOT, env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    )
+    try:
+        for _ in range(60):
+            try:
+                urllib.request.urlopen(base + "/health", timeout=2)
+                break
+            except (urllib.error.URLError, ConnectionError):
+                time.sleep(0.5)
+        else:
+            if proc.stdout:
+                print(proc.stdout.read().decode())
+            raise RuntimeError(f"测试服务(port={port})启动超时")
+        yield base
+    finally:
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGINT)
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
 
 
 results: list[tuple[str, bool, str]] = []
@@ -331,6 +394,191 @@ def run_tests(base: str) -> int:
           canon in out_files
           and not any(n in out_files for n in attempt_files),
           f"files={out_files}")
+
+    # ---------------- T7：出图后副本未实际退出，槽位不释放 ----------------
+    # 编排（无竞态）：original 0.3s 快速出图、不 linger；duplicate 0.8s 才
+    # 出图、且 linger 6s；对冲阈值 0.2s。original 先交付 -> 作业立即
+    # succeeded 并终止仍在跑的 duplicate；duplicate 的 SIGTERM 处理器给 1s
+    # 宽限才真正退出——这期间作业已出图但槽位仍被未实际退出的副本占用，
+    # 最终 duplicate 以 killed 收场、槽位才释放。
+    print("\n== T7 出图后副本未实际退出前槽位仍占用 ==")
+    r = http("POST", base, "/jobs", {"tiles": [{
+        "tile_id": tiles[0],
+        "original_duration": 0.3,
+        "duplicate_duration": 0.8,
+        "hedge_threshold": 0.2,
+        "duplicate_linger_after": 6.0,
+    }]})
+    jid7 = r["job_ids"][0]
+    # 等作业先出图（succeeded），但此时 duplicate 仍在 stopping 宽限期
+    j7 = wait_state(base, jid7, {"succeeded", "failed"})
+    a7 = kinds(j7)
+    check("T7.1 作业已出图成功（由原任务交付）",
+          j7["state"] == "succeeded"
+          and j7["result_attempt_id"] == a7["original"]["attempt_id"])
+    check("T7.2 成品已交付且可下载（值班核对用旧预览不被清理）",
+          http_bytes(base, f"/jobs/{jid7}/thumbnail")[:8]
+          == b"\x89PNG\r\n\x1a\n")
+    # succeeded 后立刻采样：副本可能仍在 stopping（宽限 1s，tick 0.1s）
+    # 轮询最多 0.8s 捕捉 stopping 窗口
+    saw_stopping_with_slot = False
+    deadline = time.monotonic() + 0.8
+    while time.monotonic() < deadline:
+        j7 = http("GET", base, f"/jobs/{jid7}")
+        dup = kinds(j7).get("duplicate")
+        st = http("GET", base, "/status")
+        if (dup and dup["state"] == "stopping"
+                and st["occupied_slots"] >= 1):
+            saw_stopping_with_slot = True
+            break
+        time.sleep(0.05)
+    check("T7.3 副本 stopping（未实际退出）期间槽位仍占用",
+          saw_stopping_with_slot,
+          f"dup={kinds(j7).get('duplicate', {}).get('state')} "
+          f"occupied={http('GET', base, '/status')['occupied_slots']}")
+    # 实际退出后槽位才释放
+    wait_occupied(base, 0, timeout=10.0)
+    j7 = http("GET", base, f"/jobs/{jid7}")
+    check("T7.4 副本实际退出后变 killed 且槽位归零",
+          kinds(j7)["duplicate"]["state"] == "killed"
+          and kinds(j7)["duplicate"]["terminate_reason"]
+          == "first_success_delivered",
+          kinds(j7)["duplicate"]["state"])
+    # 出图早于副本退出：done_at 早于 duplicate 的 ended_at
+    check("T7.5 作业出图时间不晚于副本退出时间",
+          j7["done_at"] is not None
+          and kinds(j7)["duplicate"]["ended_at"] is not None
+          and j7["done_at"] <= kinds(j7)["duplicate"]["ended_at"] + 1e-6,
+          f"done={j7['done_at']} dup_end={kinds(j7)['duplicate']['ended_at']}")
+    check("T7.6 旧成品在副本退出后仍可下载",
+          http_bytes(base, f"/jobs/{jid7}/thumbnail")[:8]
+          == b"\x89PNG\r\n\x1a\n")
+
+    # ---------------- T8：启动失败释放占位，后续作业接管 ----------------
+    print("\n== T8 子进程启动失败：占位释放、排队作业接管 ==")
+    # SCHED_SPAWN_FAIL_AT=1：该实例第 1 次 spawn 必失败；之后恢复正常
+    with spawn_server(
+            8011, Path("/tmp/selftest-data-t8"),
+            extra_env={"SCHED_SPAWN_FAIL_AT": "1"}) as base8:
+        r = http("POST", base8, "/jobs", {"tiles": [
+            {"tile_id": tiles[0], "original_duration": 0.3},
+            {"tile_id": tiles[1], "original_duration": 0.3},
+        ]})
+        jid8a, jid8b = r["job_ids"]
+        j8a = wait_state(base8, jid8a, {"succeeded", "failed"})
+        check("T8.1 首次 spawn 失败 -> 占位释放、作业判失败",
+              j8a["state"] == "failed"
+              and len(j8a["attempts"]) == 1
+              and j8a["attempts"][0]["state"] == "failed"
+              and "spawn failed" in (j8a["attempts"][0].get("error") or ""),
+              j8a.get("error", ""))
+        j8b = wait_state(base8, jid8b, {"succeeded", "failed"})
+        check("T8.2 槽位未泄漏：后续排队作业正常接管并出图",
+              j8b["state"] == "succeeded"
+              and len(j8b["attempts"]) == 1)
+        wait_occupied(base8, 0, timeout=10.0)
+        st8 = http("GET", base8, "/status")
+        check("T8.3 收尾后槽位归零、无残留占槽",
+              st8["occupied_slots"] == 0 and st8["queued_originals"] == 0,
+              str({k: st8[k] for k in ("occupied_slots",
+                                       "queued_originals", "active_jobs")}))
+
+    # ---------------- T9：大量历史 + 排队，访问次数界与接单顺序 ----------------
+    print("\n== T9 历史/排队规模化下的访问次数与接单顺序 ==")
+    # 先等长跑遗留排空
+    deadline = time.monotonic() + 25
+    while time.monotonic() < deadline:
+        if http("GET", base, "/status")["occupied_slots"] == 0:
+            break
+        time.sleep(0.3)
+    history_before = http("GET", base, "/status")["total_jobs"]
+
+    # 60 个快速作业制造大量历史（2 槽串行消化）
+    hist_specs = [
+        {"tile_id": tiles[i % len(tiles)], "original_duration": 0.05,
+         "hedge_threshold": 10.0}
+        for i in range(60)
+    ]
+    r = http("POST", base, "/jobs", {"tiles": hist_specs})
+    hist_ids = r["job_ids"]
+    first_hist_id = hist_ids[0]
+    # 等历史全部完成
+    deadline = time.monotonic() + 40
+    while time.monotonic() < deadline:
+        st = http("GET", base, "/status")
+        if (st["total_jobs"] >= history_before + 60
+                and st["occupied_slots"] == 0
+                and st["queued_originals"] == 0):
+            break
+        time.sleep(0.2)
+    st = http("GET", base, "/status")
+    check("T9.1 60 个历史作业全部消化、槽位排空",
+          st["total_jobs"] >= history_before + 60
+          and st["occupied_slots"] == 0 and st["queued_originals"] == 0,
+          str({k: st[k] for k in ("total_jobs", "occupied_slots",
+                                  "queued_originals")}))
+
+    # 再压一批长作业制造排队，采集运行期统计
+    queue_specs = [
+        {"tile_id": tiles[i % len(tiles)], "original_duration": 3.0,
+         "hedge_threshold": 10.0}
+        for i in range(8)
+    ]
+    r = http("POST", base, "/jobs", {"tiles": queue_specs})
+    queue_ids = r["job_ids"]
+    time.sleep(0.6)  # 让若干 tick 在“2 槽占满 + 6 个排队”下运行
+    st = http("GET", base, "/status")
+    check("T9.2 排队存在时排队数 >= 1 且占槽不超过槽位上限",
+          st["queued_originals"] >= 1
+          and 0 <= st["occupied_slots"] <= st["max_slots"],
+          str({k: st[k] for k in ("queued_originals", "occupied_slots",
+                                  "max_slots")}))
+    recent = st["recent_ticks"]
+    # 结构上界：访问次数 <= 3 * 槽位数 + 本轮派发量（详见 README 复杂度分析）
+    bound_ok = all(
+        t["job_accesses"] <= 3 * st["max_slots"] + t["dispatches"]
+        for t in recent
+    )
+    max_access = max((t["job_accesses"] for t in recent), default=0)
+    check("T9.3 每轮访问次数 <= 3*槽位+本轮派发量（与历史作业数无关）",
+          bound_ok and recent,
+          f"max_accesses={max_access} max_slots={st['max_slots']} "
+          f"total_jobs={st['total_jobs']} ticks={len(recent)}")
+    # 空转轮：无派发、无回收时访问应为 0（连 active 都不扫）
+    idle = [t for t in recent if t["dispatches"] == 0 and t["reaps"] == 0
+            and t["preemptions"] == 0]
+    check("T9.4 纯空转 tick 不访问任何作业记录",
+          all(t["job_accesses"] == 0 for t in idle) and bool(idle),
+          f"idle_ticks={len(idle)} sample={idle[:2]}")
+
+    # GET /jobs 严格按接单顺序（含历史 + 排队），凭原作业号可查详情/下载
+    listing = http("GET", base, "/jobs")
+    listed_ids = [j["job_id"] for j in listing["jobs"]]
+    listed_seq = [j["seq_no"] for j in listing["jobs"]]
+    check("T9.5 /jobs 按接单顺序（seq_no 严格递增）且包含全部作业",
+          listed_seq == sorted(listed_seq)
+          and len(set(listed_seq)) == len(listed_seq)
+          and len(listed_ids) == listing["total_jobs"]
+          and first_hist_id in listed_ids)
+    detail = http("GET", base, f"/jobs/{first_hist_id}")
+    check("T9.6 凭原作业号可查最早历史作业详情",
+          detail["job_id"] == first_hist_id and detail["state"]
+          == "succeeded")
+    png = http_bytes(base, f"/jobs/{first_hist_id}/thumbnail")
+    check("T9.7 历史旧成品仍可下载（预览保留给值班核对）",
+          png[:8] == b"\x89PNG\r\n\x1a\n" and len(png) > 100,
+          f"{len(png)} bytes")
+    check("T9.8 /jobs 概览含排队数、占槽数、最近一轮访问次数",
+          {"occupied_slots", "queued_originals", "last_tick"}
+          <= set(listing)
+          and "job_accesses" in listing["last_tick"])
+
+    # 等这批排队作业自然结束，避免影响后续（本场景为最后一个用例）
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if http("GET", base, "/status")["occupied_slots"] == 0:
+            break
+        time.sleep(0.3)
 
     # ---------------- 汇总 ----------------
     passed = sum(1 for _, ok, _ in results if ok)
